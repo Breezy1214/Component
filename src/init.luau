@@ -217,13 +217,13 @@ local RunService = game:GetService("RunService")
 
 --// Dependencies //--
 local Packages = script.Parent
-local Promise = require(Packages.Promise)
 local Janitor = require(Packages.Janitor)
-local Symbol = require(Packages.Symbol)
+local Promise = require(Packages.Promise)
 local Signal = require(Packages.Signal)
+local Symbol = require(Packages.Symbol)
 
 type Janitor = Janitor.Janitor
-type table = {[any]: any}
+type table = { [any]: any }
 type Component = table
 type ComponentClass = table
 
@@ -245,6 +245,7 @@ local KEY_STARTED = Symbol("Started")
 local KEY_CLASS_ACTIVE_EXTENSIONS = Symbol("ClassActiveExtensions")
 local KEY_SHARED_EXTENSIONS = Symbol("SharedExtensions")
 local KEY_TEARDOWN = Symbol("Teardown")
+local KEY_DROPPED = Symbol("Dropped")
 
 local renderId = 0
 local function NextRenderName(): string
@@ -252,13 +253,32 @@ local function NextRenderName(): string
 	return "ComponentRender" .. tostring(renderId)
 end
 
-local function InvokeExtensionFn(component, fnName: string)
+local function InvokeExtensionFn(component, fnName: string, invoke: ((fn: any, component: any) -> ())?)
+	for _, extension in ipairs(component[KEY_ACTIVE_EXTENSIONS]) do
+		local fn = extension[fnName]
+		if type(fn) == "function" then
+			if invoke then
+				invoke(fn, component)
+			else
+				fn(component)
+			end
+		end
+	end
+end
+
+-- Stopping the component clears KEY_STARTING.
+local function RunStartHooks(component, fnName: string): boolean
 	for _, extension in ipairs(component[KEY_ACTIVE_EXTENSIONS]) do
 		local fn = extension[fnName]
 		if type(fn) == "function" then
 			fn(component)
+			if component[KEY_STARTING] == nil then
+				return false
+			end
 		end
 	end
+
+	return true
 end
 
 local function ShouldConstruct(component): boolean
@@ -274,8 +294,7 @@ local function ShouldConstruct(component): boolean
 	return true
 end
 
--- An extension that is already in the list moves to the front, followed by its own
--- dependencies, which is what puts dependencies ahead of the extensions that need them.
+-- Moving a repeated extension to the front is what puts dependencies before their dependents.
 local function OrderExtensions(extensionList, activeExtensions, shouldExtend: (extension: any) -> boolean)
 	if not extensionList then
 		return activeExtensions
@@ -298,60 +317,24 @@ local function OrderExtensions(extensionList, activeExtensions, shouldExtend: (e
 	return activeExtensions
 end
 
-local function IsUnconditional(extension): boolean
-	return not extension.ShouldExtend
-end
-
-local function HasConditionalExtension(extensionList): boolean
-	if not extensionList then
-		return false
-	end
-
-	for _, extension in ipairs(extensionList) do
-		if not IsUnconditional(extension) or HasConditionalExtension(extension.Extensions) then
-			return true
-		end
-	end
-
-	return false
-end
-
--- Without a ShouldExtend anywhere, every component of a class has the same extensions,
--- so they share one list instead of each building its own.
-local function GetActiveExtensions(componentClass, component)
-	local shared = componentClass[KEY_SHARED_EXTENSIONS]
-	if shared then
-		return shared
-	end
-
-	local extensionList = componentClass[KEY_EXTENSIONS]
-	local classExtensions = table.clone(componentClass[KEY_CLASS_ACTIVE_EXTENSIONS])
-
-	if shared == nil then
-		if not HasConditionalExtension(extensionList) then
-			shared = OrderExtensions(extensionList, classExtensions, IsUnconditional)
-			componentClass[KEY_SHARED_EXTENSIONS] = shared
-
-			return shared
-		end
-
-		componentClass[KEY_SHARED_EXTENSIONS] = false
-	end
-
+local function GetConditionalExtensions(componentClass, component)
 	local decisions = {}
-	return OrderExtensions(extensionList, classExtensions, function(extension): boolean
-		local decision = decisions[extension]
-		if decision == nil then
-			local fn = extension.ShouldExtend
-			decision = if type(fn) == "function" then not not fn(component) else not fn
-			decisions[extension] = decision
-		end
+	return OrderExtensions(
+		componentClass[KEY_EXTENSIONS],
+		table.clone(componentClass[KEY_CLASS_ACTIVE_EXTENSIONS]),
+		function(extension): boolean
+			local decision = decisions[extension]
+			if decision == nil then
+				local fn = extension.ShouldExtend
+				decision = if type(fn) == "function" then not not fn(component) else not fn
+				decisions[extension] = decision
+			end
 
-		return decision
-	end)
+			return decision
+		end
+	)
 end
 
--- Added by Raildex
 local function BindExtensionMethod(component, extension)
 	if extension.Methods then
 		for key, value in extension.Methods do
@@ -374,20 +357,10 @@ local function DescribeError(err): string
 	return debug.traceback(tostring(err), 2)
 end
 
--- Reports an error without letting it skip the rest of the shutdown.
 local function RunStopStep(fn, component)
 	local success, message = xpcall(fn, DescribeError, component)
 	if not success then
 		task.spawn(error, message, 0)
-	end
-end
-
-local function RunStopHooks(component, fnName: string)
-	for _, extension in ipairs(component[KEY_ACTIVE_EXTENSIONS]) do
-		local fn = extension[fnName]
-		if type(fn) == "function" then
-			RunStopStep(fn, component)
-		end
 	end
 end
 
@@ -444,7 +417,6 @@ Component.DelaySetup = script:GetAttribute("DelaySetup") or false
 	```
 ]=]
 
-
 --[=[
 	@tag Component
 	@param config ComponentConfig
@@ -496,9 +468,6 @@ Component.DelaySetup = script:GetAttribute("DelaySetup") or false
 function Component.new(config: ComponentConfig)
 	local customComponent = {}
 	customComponent.__index = customComponent
-	-- customComponent.__tostring = function()
-	-- 	return "Component<" .. config.Tag .. ">"
-	-- end
 	customComponent[KEY_ANCESTORS] = config.Ancestors or DEFAULT_ANCESTORS
 	customComponent[KEY_INST_TO_COMPONENTS] = {}
 	customComponent[KEY_COMPONENTS] = {}
@@ -510,6 +479,7 @@ function Component.new(config: ComponentConfig)
 	customComponent.AncestorsChanged = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
 	customComponent.Started = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
 	customComponent.Stopped = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
+	customComponent[KEY_DROPPED] = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
 	setmetatable(customComponent, Component)
 
 	table.insert(UNSETUP_COMPONENTS, customComponent)
@@ -539,25 +509,24 @@ end
 	end
 	```
 ]=]
-function Component.getUnsetupComponents(): {ComponentClass}
+function Component.getUnsetupComponents(): { ComponentClass }
 	return table.clone(UNSETUP_COMPONENTS) :: any
 end
-
 
 function Component:_instantiate(instance: Instance)
 	local component = setmetatable({}, self)
 	component.Instance = instance
 
-	local activeExtensions = GetActiveExtensions(self, component)
-	component[KEY_ACTIVE_EXTENSIONS] = activeExtensions
-
-	if not self[KEY_SHARED_EXTENSIONS] then
+	local activeExtensions = self[KEY_SHARED_EXTENSIONS]
+	if not activeExtensions then
+		activeExtensions = GetConditionalExtensions(self, component)
 		for _, extension in ipairs(activeExtensions) do
 			if not table.find(self[KEY_CLASS_ACTIVE_EXTENSIONS], extension) then
 				BindExtensionMethod(component, extension)
 			end
 		end
 	end
+	component[KEY_ACTIVE_EXTENSIONS] = activeExtensions
 
 	if not ShouldConstruct(component) then
 		return nil
@@ -597,25 +566,33 @@ function Component:_setup()
 	local lastConstructId = 0
 	local isDestroyed = false
 
-	self[KEY_CLASS_ACTIVE_EXTENSIONS] = OrderExtensions(self[KEY_EXTENSIONS], {}, IsUnconditional)
-	BindExtensionMethods(self, self[KEY_CLASS_ACTIVE_EXTENSIONS]) -- Added by Raildex
+	local extensions = self[KEY_EXTENSIONS]
+	local hasConditional = false
+	local function IncludeUnconditional(extension): boolean
+		if extension.ShouldExtend then
+			hasConditional = true
+			return false
+		end
+
+		return true
+	end
+
+	local classExtensions = OrderExtensions(extensions, {}, IncludeUnconditional)
+	self[KEY_CLASS_ACTIVE_EXTENSIONS] = classExtensions
+	BindExtensionMethods(self, classExtensions)
+	if not hasConditional then
+		self[KEY_SHARED_EXTENSIONS] = OrderExtensions(extensions, table.clone(classExtensions), IncludeUnconditional)
+	end
 
 	local function StartComponent(component)
 		component[KEY_STARTING] = coroutine.running()
 
-		-- KEY_STARTING is cleared when a hook or the Start method stops the component
-		InvokeExtensionFn(component, "Starting")
-		if component[KEY_STARTING] == nil then
+		if not RunStartHooks(component, "Starting") then
 			return
 		end
 
 		component:Start()
-		if component[KEY_STARTING] == nil then
-			return
-		end
-
-		InvokeExtensionFn(component, "Started")
-		if component[KEY_STARTING] == nil then
+		if component[KEY_STARTING] == nil or not RunStartHooks(component, "Started") then
 			return
 		end
 
@@ -682,9 +659,9 @@ function Component:_setup()
 			RunService:UnbindFromRenderStep(component._renderName)
 		end
 
-		RunStopHooks(component, "Stopping")
+		InvokeExtensionFn(component, "Stopping", RunStopStep)
 		RunStopStep(component.Stop, component)
-		RunStopHooks(component, "Stopped")
+		InvokeExtensionFn(component, "Stopped", RunStopStep)
 		self.Stopped:Fire(component)
 	end
 
@@ -694,8 +671,7 @@ function Component:_setup()
 		end
 	end
 
-	-- The id tells a construct that yields whether the instance has since been removed or
-	-- queued again.
+	-- Construct can yield, so the id is checked again in case the instance left meanwhile.
 	local function ConstructComponent(instance: Instance, id: number)
 		if pendingConstructs[instance] ~= id then
 			return
@@ -743,6 +719,8 @@ function Component:_setup()
 		end
 		if component[KEY_STARTED] or component[KEY_STARTING] then
 			task.spawn(StopComponent, component)
+		else
+			self[KEY_DROPPED]:Fire(component)
 		end
 	end
 
@@ -772,9 +750,7 @@ function Component:_setup()
 		watchingInstances[instance] = instance.AncestryChanged:Connect(function(_, parent)
 			UpdateInstance(instance, parent ~= nil)
 		end)
-		if IsInAncestorList(instance) then
-			TryConstructComponent(instance)
-		end
+		UpdateInstance(instance, true)
 	end
 
 	local function InstanceUntagged(instance: Instance)
@@ -793,19 +769,10 @@ function Component:_setup()
 		end
 	end
 
-	local function GetWatchedInstances(): { Instance }
-		local instances = {}
-		for instance in watchingInstances do
-			table.insert(instances, instance)
-		end
-
-		return instances
-	end
-
 	local janitor = self[KEY_JANITOR]
 	janitor:Add(
 		self.AncestorsChanged:Connect(function()
-			for _, instance in GetWatchedInstances() do
+			for instance in table.clone(watchingInstances) do
 				if watchingInstances[instance] then
 					UpdateInstance(instance, true)
 				end
@@ -818,7 +785,7 @@ function Component:_setup()
 
 	self[KEY_TEARDOWN] = function()
 		isDestroyed = true
-		for _, instance in GetWatchedInstances() do
+		for instance in watchingInstances do
 			InstanceUntagged(instance)
 		end
 	end
@@ -923,7 +890,7 @@ end
 	end)
 	```
 ]=]
-function Component:UpdateAncestors(newAncestors: {Instance})
+function Component:UpdateAncestors(newAncestors: { Instance })
 	local lastAncestors = self[KEY_ANCESTORS]
 	self[KEY_ANCESTORS] = newAncestors
 	self.AncestorsChanged:Fire(newAncestors, lastAncestors)
@@ -934,7 +901,7 @@ end
 
 	Gets the current valid ancestors of a component class.
 ]=]
-function Component:GetAncestors(): {Instance}
+function Component:GetAncestors(): { Instance }
 	return table.clone(self[KEY_ANCESTORS])
 end
 
@@ -1012,7 +979,6 @@ function Component:GetComponent(componentClass)
 	return componentClass[KEY_INST_TO_COMPONENTS][self.Instance]
 end
 
-
 --[=[
 	@tag Component Instance
 	@return Connection
@@ -1020,7 +986,7 @@ end
 	Ties a function to the lifecycle of the calling component and the equivalent component of the given
 	`componentClass`. The function is run whenever a component of the given class is started. The given
 	function passes the sibling component of the given class and a janitor to handle any connections
-	you may make within it. The Janitor is cleaned up whenever either compenent is stopped.
+	you may make within it. The Janitor is cleaned up whenever either component is stopped.
 
 	Given an array of component classes, the function runs while all of them are present, and
 	is passed an array of their components in the same order.
@@ -1079,8 +1045,8 @@ function Component:WhileHasComponent(
 			activeJani = nil
 			activeComponents = nil
 
-			-- The callback may already have destroyed it, which strips its methods.
-			if jani.Destroy then
+			-- The callback may have destroyed it already.
+			if Janitor.Is(jani) then
 				jani:Destroy()
 			end
 		end
@@ -1089,7 +1055,7 @@ function Component:WhileHasComponent(
 	local function GetSiblings(): { Component }?
 		local siblings = {}
 		for index, class in ipairs(componentClasses) do
-			local sibling = class[KEY_INST_TO_COMPONENTS][instance]
+			local sibling = self:GetComponent(class)
 			if not sibling then
 				return nil
 			end
@@ -1133,30 +1099,36 @@ function Component:WhileHasComponent(
 			return
 		end
 
-		if activeJani == jani and jani.Add then
+		if activeJani == jani and Janitor.Is(jani) then
 			jani:Add(thread)
 		else
 			pcall(task.cancel, thread)
 		end
 	end
 
+	-- A component dropped before it started never fires Stopped.
+	local function OnRemoved(class: ComponentClass, callback: (component: Component) -> ())
+		bindJani:Add(class.Stopped:Connect(callback))
+		bindJani:Add(class[KEY_DROPPED]:Connect(callback))
+	end
+
 	bindJani:Add(Deactivate, true)
-	bindJani:Add(self.Stopped:Connect(function(component)
+	OnRemoved(self, function(component)
 		if component == self then
 			connProxy.Disconnect()
 		end
-	end))
+	end)
 	for _, class in ipairs(componentClasses) do
 		bindJani:Add(class.Started:Connect(function(component)
 			if component.Instance == instance then
 				ActivateIfAllPresent()
 			end
 		end))
-		bindJani:Add(class.Stopped:Connect(function(component)
+		OnRemoved(class, function(component)
 			if activeComponents and table.find(activeComponents, component) then
 				Deactivate()
 			end
-		end))
+		end)
 	end
 
 	ActivateIfAllPresent()
@@ -1169,7 +1141,6 @@ function Component:ForEachSibling(...)
 	warn("ForEachSibling is deprecated. Use WhileHasComponent instead.")
 	return self:WhileHasComponent(...)
 end
-
 
 --[=[
 	@tag Component Class

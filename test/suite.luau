@@ -46,11 +46,14 @@ local function newFolder(parent: any): any
 	return folder
 end
 
-local function newClass(Component: any, config: any?): any
+local function newTag(): string
 	tagId += 1
+	return `{tagPrefix}{tagId}`
+end
 
+local function newClass(Component: any, config: any?): any
 	local options = config or {}
-	options.Tag = `{tagPrefix}{tagId}`
+	options.Tag = options.Tag or newTag()
 
 	local class = Component.new(options)
 	table.insert(cleanups, function()
@@ -301,15 +304,11 @@ regression("finds components through GetAll, FromInstance and GetComponent", fun
 end)
 
 regression("picks up instances tagged before the class existed", function(Component)
-	tagId += 1
-	local tag = `{tagPrefix}{tagId}`
+	local tag = newTag()
 	local instance = newFolder(workspace)
 	instance:AddTag(tag)
 
-	local class = Component.new({ Tag = tag })
-	table.insert(cleanups, function()
-		class:Destroy()
-	end)
+	local class = newClass(Component, { Tag = tag })
 	expect(class:FromInstance(instance), nil, "component before deferring")
 	settle()
 	expect(class:FromInstance(instance) ~= nil, true, "component")
@@ -742,15 +741,11 @@ fix("keeps one component when an instance is tagged again while Construct yields
 end)
 
 fix("ignores an instance untagged before a new class picked it up", function(Component)
-	tagId += 1
-	local tag = `{tagPrefix}{tagId}`
+	local tag = newTag()
 	local instance = newFolder(workspace)
 	instance:AddTag(tag)
 
-	local class = Component.new({ Tag = tag })
-	table.insert(cleanups, function()
-		class:Destroy()
-	end)
+	local class = newClass(Component, { Tag = tag })
 	instance:RemoveTag(tag)
 	settle()
 
@@ -781,6 +776,26 @@ fix("does not call Start after a Starting hook stopped the component", function(
 
 	expect(stopped, 1, "stops")
 	expect(started, 0, "starts after stopping")
+end)
+
+fix("skips the remaining Starting hooks once one stops the component", function(Component)
+	local log = {}
+	local class
+	local stopper = {
+		Starting = function(component)
+			component.Instance:RemoveTag(class.Tag)
+		end,
+	}
+	-- Later extensions run first.
+	class = newClass(Component, { Extensions = { newRecorder(log, "ext"), stopper } })
+	class.Stopped:Connect(function()
+		table.insert(log, "signal.Stopped")
+	end)
+
+	newTagged(class, workspace)
+	settle()
+
+	expect(log[#log], "signal.Stopped", "last step")
 end)
 
 fix("does not leave updates running when a Started hook stops the component", function(Component)
@@ -878,12 +893,11 @@ regression("can be destroyed twice, with or without having been set up", functio
 end)
 
 fix("constructs nothing after the class is destroyed", function(Component)
-	tagId += 1
-	local tag = `{tagPrefix}{tagId}`
+	local tag = newTag()
 	newFolder(workspace):AddTag(tag)
 
 	local constructed = 0
-	local class = Component.new({ Tag = tag })
+	local class = newClass(Component, { Tag = tag })
 	function class:Construct()
 		constructed += 1
 	end
@@ -999,21 +1013,28 @@ regression("cancels a WhileHasComponent callback that is still yielding", functi
 	expect(finished, false, "callback ran to the end")
 end)
 
-fix("runs WhileHasComponent again when a sibling is replaced before it started", function(Component)
+fix("releases WhileHasComponent when its owner is dropped before it starts", function(Component)
 	local class, sibling = newClass(Component), newClass(Component)
-	local active, latest = 0, nil
-	function sibling:Construct()
-		if not latest then
-			task.defer(function()
-				self.Instance:RemoveTag(sibling.Tag)
-			end)
-		end
+	function class:Construct()
+		self:WhileHasComponent(sibling, function() end)
 	end
 
 	local instance = newTagged(class, workspace)
+	task.defer(instance.RemoveTag, instance, class.Tag)
+	settle()
+
+	expect(#class:GetAll(), 0, "components")
+	expect(countListeners(sibling.Started), 0, "listeners left on the sibling's Started")
+	expect(countListeners(sibling.Stopped), 0, "listeners left on the sibling's Stopped")
+end)
+
+fix("runs WhileHasComponent again when a sibling is replaced before it started", function(Component)
+	local class, sibling = newClass(Component), newClass(Component)
+	local active, latest = 0, nil
+	local instance = newTagged(class, workspace)
 	settle()
 	local component = class:FromInstance(instance)
-	sibling.Construct = function(self)
+	function sibling:Construct()
 		task.defer(function()
 			component:WhileHasComponent(sibling, function(found, janitor)
 				latest = if found.Instance then found else found[1]
@@ -1027,6 +1048,8 @@ fix("runs WhileHasComponent again when a sibling is replaced before it started",
 	end
 	instance:AddTag(sibling.Tag)
 	settle()
+
+	expect(active, 0, "active once the sibling is dropped")
 
 	sibling.Construct = nil
 	instance:AddTag(sibling.Tag)

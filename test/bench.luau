@@ -6,8 +6,8 @@
 local tagPrefix = `ComponentBench{tostring({}):match("%x+$")}_`
 local tagId = 0
 
-local function settle(frames: number?)
-	for _ = 1, frames or 3 do
+local function settle()
+	for _ = 1, 3 do
 		task.wait()
 	end
 end

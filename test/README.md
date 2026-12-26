@@ -1,7 +1,5 @@
 # Tests
 
-`suite.luau` holds the cases. `regression` cases must pass on raild3x/component 0.2.0 and on this fork; `fix` cases cover what the fork changed.
-
 ## From the command line
 
 Needs [Lune](https://lune-org.github.io/docs) and the dependencies in `Packages` (`wally install`). Runs the suite against a mock engine, with immediate and with deferred signals:

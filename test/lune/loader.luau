@@ -13,7 +13,7 @@ local Loader = {}
 local Node = {}
 
 local function newNode(name: string, parent)
-	return setmetatable({ Name = name, Parent = parent, children = {}, loaded = false }, Node)
+	return setmetatable({ Name = name, Parent = parent, children = {} }, Node)
 end
 
 function Node.__index(node, key)
@@ -77,7 +77,7 @@ end
 
 function Loader.newRequire(globals: { [string]: any })
 	local function requireNode(node)
-		if node.loaded then
+		if node.result ~= nil then
 			return node.result
 		end
 		if not node.source then
@@ -94,7 +94,6 @@ function Loader.newRequire(globals: { [string]: any })
 			injectGlobals = true,
 		})
 		node.result = chunk()
-		node.loaded = true
 
 		return node.result
 	end

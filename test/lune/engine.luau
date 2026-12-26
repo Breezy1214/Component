@@ -15,8 +15,7 @@ function Engine.new(signalBehavior: SignalBehavior)
 
 	local typeNames = setmetatable({}, { __mode = "k" })
 	local instanceData = setmetatable({}, { __mode = "k" })
-	local tagSignals = {}
-	local tagged = {}
+	local tagStates = {}
 	local game
 
 	local Connection = {}
@@ -47,25 +46,16 @@ function Engine.new(signalBehavior: SignalBehavior)
 	function EngineSignal:Connect(callback)
 		local connection =
 			setmetatable({ Connected = true, dropped = false, signal = self, callback = callback }, Connection)
-		typeNames[connection] = "RBXScriptConnection"
 		table.insert(self.connections, connection)
-
-		return connection
-	end
-
-	function EngineSignal:Once(callback)
-		local connection
-		connection = self:Connect(function(...)
-			connection:Disconnect()
-			callback(...)
-		end)
 
 		return connection
 	end
 
 	function EngineSignal:Wait()
 		local thread = coroutine.running()
-		self:Once(function(...)
+		local connection
+		connection = self:Connect(function(...)
+			connection:Disconnect()
 			task.spawn(thread, ...)
 		end)
 
@@ -94,15 +84,14 @@ function Engine.new(signalBehavior: SignalBehavior)
 		table.clear(signal.connections)
 	end
 
-	local function getTagSignals(tag: string)
-		local signals = tagSignals[tag]
-		if not signals then
-			signals = { added = newSignal(), removed = newSignal() }
-			tagSignals[tag] = signals
-			tagged[tag] = {}
+	local function getTagState(tag: string)
+		local state = tagStates[tag]
+		if not state then
+			state = { added = newSignal(), removed = newSignal(), instances = {} }
+			tagStates[tag] = state
 		end
 
-		return signals
+		return state
 	end
 
 	local Instance = {}
@@ -131,14 +120,14 @@ function Engine.new(signalBehavior: SignalBehavior)
 	end
 
 	local function setTagged(instance, tag: string, isTagged: boolean)
-		local signals = getTagSignals(tag)
-		local instances = tagged[tag]
+		local state = getTagState(tag)
+		local instances = state.instances
 		if isTagged and not instances[instance] then
 			instances[instance] = true
-			fire(signals.added, instance)
+			fire(state.added, instance)
 		elseif not isTagged and instances[instance] then
 			instances[instance] = nil
-			fire(signals.removed, instance)
+			fire(state.removed, instance)
 		end
 	end
 
@@ -219,7 +208,6 @@ function Engine.new(signalBehavior: SignalBehavior)
 			tags = {},
 			signals = {
 				AncestryChanged = newSignal(),
-				Destroying = newSignal(),
 				Event = if className == "BindableEvent" then newSignal() else nil,
 			},
 		}
@@ -263,7 +251,6 @@ function Engine.new(signalBehavior: SignalBehavior)
 			return
 		end
 
-		fire(data.signals.Destroying)
 		setParent(self, nil)
 		data.locked = true
 
@@ -278,7 +265,7 @@ function Engine.new(signalBehavior: SignalBehavior)
 	game = Instance.new("DataModel")
 
 	local services = {}
-	for _, name in { "Workspace", "Players", "ReplicatedStorage" } do
+	for _, name in { "Workspace", "Players" } do
 		services[name] = Instance.new(name, game)
 	end
 
@@ -290,26 +277,20 @@ function Engine.new(signalBehavior: SignalBehavior)
 	services.CollectionService = CollectionService
 
 	function CollectionService:GetInstanceAddedSignal(tag: string)
-		return getTagSignals(tag).added
+		return getTagState(tag).added
 	end
 
 	function CollectionService:GetInstanceRemovedSignal(tag: string)
-		return getTagSignals(tag).removed
+		return getTagState(tag).removed
 	end
 
 	function CollectionService:GetTagged(tag: string)
-		getTagSignals(tag)
-
 		local list = {}
-		for instance in tagged[tag] do
+		for instance in getTagState(tag).instances do
 			table.insert(list, instance)
 		end
 
 		return list
-	end
-
-	function CollectionService:HasTag(instance, tag: string): boolean
-		return instance:HasTag(tag)
 	end
 
 	local RunService = { Heartbeat = newSignal(), Stepped = newSignal(), RenderStepped = newSignal() }
@@ -318,14 +299,6 @@ function Engine.new(signalBehavior: SignalBehavior)
 
 	function RunService:IsServer(): boolean
 		return false
-	end
-
-	function RunService:IsClient(): boolean
-		return true
-	end
-
-	function RunService:IsStudio(): boolean
-		return true
 	end
 
 	function RunService:BindToRenderStep(name: string, _priority: number, callback)

@@ -9,9 +9,7 @@
 	here: in a running game, everything else allocating drowns them out.
 ]]
 
-local fs = require("@lune/fs")
 local process = require("@lune/process")
-local task = require("@lune/task")
 
 local Engine = require("./engine")
 local Loader = require("./loader")
@@ -47,11 +45,10 @@ local function loadModules(signalBehavior: Engine.SignalBehavior)
 end
 
 if options.memory then
-	local Component, _, Bench, engine = loadModules("Immediate")
+	local Component, _, Bench = loadModules("Immediate")
 	print(string.format("kept per tag and untag:   %.3f KB", Bench.leakPerCycle(Component, {})))
 	print(string.format("held by one component:    %.3f KB", Bench.memoryPerComponent(Component, {})))
 	print(string.format("held by WhileHasComponent: %.3f KB", select(2, Bench.whileHasComponent(Component))))
-	engine.stop()
 	process.exit(0)
 end
 

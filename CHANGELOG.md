@@ -16,12 +16,12 @@ First release of this fork, based on raild3x/component 0.2.0.
 - An instance untagged, destroyed or moved out of its ancestors before its deferred `Construct` ran, or while `Construct` yielded, still got a component that started and never stopped.
 - Tagging an instance again while `Construct` yielded could start two components for it.
 - An instance untagged right after a class was created could still get a component.
-- `Start` ran after a `Starting` hook had stopped the component, and update connections were made after a `Started` hook had.
+- After a `Starting` or `Started` hook stopped the component, the remaining hooks, `Start` and the update connections still ran.
 
 ### Fixed: WhileHasComponent
 
 - A single class now passes its component, as documented, instead of a one-element array. An array of classes now passes the array, instead of only its first component.
-- The callback runs again when a sibling is replaced before it started.
+- A sibling removed before it started now ends the callback, and a replacement runs it again.
 
 ### Fixed: setup
 
@@ -39,4 +39,4 @@ First release of this fork, based on raild3x/component 0.2.0.
 
 - `Component:Destroy()` now stops running components, so their `Stop` methods and hooks run.
 - `UpdateAncestors` visits instances in no particular order. It used to visit the most recently tagged first.
-- `Extensions` arrays are read when a class's first component is constructed. Extensions added to the array later were picked up before.
+- `Extensions` arrays are read when the class is set up. Extensions added to the array later were picked up before.
