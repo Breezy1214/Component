@@ -1,0 +1,22 @@
+[package]
+name = "breezy1214/component"
+description = "Bind components to Roblox instances with CollectionService tags. A leak-free, faster fork of raild3x/component, itself a fork of Sleitnick's Component."
+authors = ["Stephen Leitnick", "Logan Hunt (Raildex)", "Breezy1214"]
+version = "0.3.0"
+license = "MIT"
+realm = "shared"
+registry = "https://github.com/UpliftGames/wally-index"
+exclude = [
+	"Packages",
+	"setup",
+	"test",
+	"sourcemap.json",
+	"selene.toml",
+	"stylua.toml",
+]
+
+[dependencies]
+Janitor = "howmanysmall/janitor@^1.16.0"
+Promise = "evaera/promise@^4.0.0"
+Signal = "lucasmzreal/fastsignal@^10.2.1"
+Symbol = "sleitnick/symbol@^2.0.1"
