@@ -219,10 +219,8 @@ local RunService = game:GetService("RunService")
 local Packages = script.Parent
 local Promise = require(Packages.Promise)
 local Janitor = require(Packages.Janitor)
-local RailUtil = require(Packages.RailUtil)
 local Symbol = require(Packages.Symbol)
 local Signal = require(Packages.Signal)
-local Trove = require(Packages.Trove)
 
 type Janitor = Janitor.Janitor
 type table = {[any]: any}
@@ -239,12 +237,14 @@ local KEY_ANCESTORS = Symbol("Ancestors")
 local KEY_INST_TO_COMPONENTS = Symbol("InstancesToComponents")
 local KEY_LOCK_CONSTRUCT = Symbol("LockConstruct")
 local KEY_COMPONENTS = Symbol("Components")
-local KEY_TROVE = Symbol("Trove")
+local KEY_JANITOR = Symbol("Janitor")
 local KEY_EXTENSIONS = Symbol("Extensions")
 local KEY_ACTIVE_EXTENSIONS = Symbol("ActiveExtensions")
 local KEY_STARTING = Symbol("Starting")
 local KEY_STARTED = Symbol("Started")
 local KEY_CLASS_ACTIVE_EXTENSIONS = Symbol("ClassActiveExtensions")
+local KEY_SHARED_EXTENSIONS = Symbol("SharedExtensions")
+local KEY_TEARDOWN = Symbol("Teardown")
 
 local renderId = 0
 local function NextRenderName(): string
@@ -274,47 +274,81 @@ local function ShouldConstruct(component): boolean
 	return true
 end
 
--- Handles which extensions should be applied and in what order.
-local function GetActiveExtensions(component, extensionList, activeExtensions, isClass)
-	activeExtensions = activeExtensions or {}
-	extensionList = extensionList or {}
+-- An extension that is already in the list moves to the front, followed by its own
+-- dependencies, which is what puts dependencies ahead of the extensions that need them.
+local function OrderExtensions(extensionList, activeExtensions, shouldExtend: (extension: any) -> boolean)
+	if not extensionList then
+		return activeExtensions
+	end
 
 	for _, extension in ipairs(extensionList) do
 		local idx = table.find(activeExtensions, extension)
-		local shouldExtend = false
-
-		if not idx then
-			local fn = extension.ShouldExtend
-
-			if not fn then
-				shouldExtend = true
-			elseif not isClass and type(fn) == "function" then
-				shouldExtend = fn(component)
-			end
+		if idx then
+			table.remove(activeExtensions, idx)
+			table.insert(activeExtensions, 1, extension)
+		elseif shouldExtend(extension) then
+			table.insert(activeExtensions, extension)
+		else
+			continue
 		end
 
-		if idx or shouldExtend then
-			if idx then
-				table.remove(activeExtensions, idx)
-				table.insert(activeExtensions, 1, extension)
-			else
-				table.insert(activeExtensions, extension)
-			end
-			GetActiveExtensions(component, extension.Extensions, activeExtensions, isClass)
+		OrderExtensions(extension.Extensions, activeExtensions, shouldExtend)
+	end
+
+	return activeExtensions
+end
+
+local function IsUnconditional(extension): boolean
+	return not extension.ShouldExtend
+end
+
+local function HasConditionalExtension(extensionList): boolean
+	if not extensionList then
+		return false
+	end
+
+	for _, extension in ipairs(extensionList) do
+		if not IsUnconditional(extension) or HasConditionalExtension(extension.Extensions) then
+			return true
 		end
 	end
 
-	if not isClass then
-        for i = #activeExtensions, 1, -1 do
-            local extension = activeExtensions[i]
-            local fn = extension.ShouldExtend
-            if type(fn) == "function" and not fn(component) then
-                table.remove(activeExtensions, i)
-            end
-        end
-    end
+	return false
+end
 
-	return activeExtensions
+-- Without a ShouldExtend anywhere, every component of a class has the same extensions,
+-- so they share one list instead of each building its own.
+local function GetActiveExtensions(componentClass, component)
+	local shared = componentClass[KEY_SHARED_EXTENSIONS]
+	if shared then
+		return shared
+	end
+
+	local extensionList = componentClass[KEY_EXTENSIONS]
+	local classExtensions = table.clone(componentClass[KEY_CLASS_ACTIVE_EXTENSIONS])
+
+	if shared == nil then
+		if not HasConditionalExtension(extensionList) then
+			shared = OrderExtensions(extensionList, classExtensions, IsUnconditional)
+			componentClass[KEY_SHARED_EXTENSIONS] = shared
+
+			return shared
+		end
+
+		componentClass[KEY_SHARED_EXTENSIONS] = false
+	end
+
+	local decisions = {}
+	return OrderExtensions(extensionList, classExtensions, function(extension): boolean
+		local decision = decisions[extension]
+		if decision == nil then
+			local fn = extension.ShouldExtend
+			decision = if type(fn) == "function" then not not fn(component) else not fn
+			decisions[extension] = decision
+		end
+
+		return decision
+	end)
 end
 
 -- Added by Raildex
@@ -333,6 +367,27 @@ end
 local function BindExtensionMethods(component, extensionList)
 	for _, extension in ipairs(extensionList) do
 		BindExtensionMethod(component, extension)
+	end
+end
+
+local function DescribeError(err): string
+	return debug.traceback(tostring(err), 2)
+end
+
+-- Reports an error without letting it skip the rest of the shutdown.
+local function RunStopStep(fn, component)
+	local success, message = xpcall(fn, DescribeError, component)
+	if not success then
+		task.spawn(error, message, 0)
+	end
+end
+
+local function RunStopHooks(component, fnName: string)
+	for _, extension in ipairs(component[KEY_ACTIVE_EXTENSIONS]) do
+		local fn = extension[fnName]
+		if type(fn) == "function" then
+			RunStopStep(fn, component)
+		end
 	end
 end
 
@@ -448,23 +503,23 @@ function Component.new(config: ComponentConfig)
 	customComponent[KEY_INST_TO_COMPONENTS] = {}
 	customComponent[KEY_COMPONENTS] = {}
 	customComponent[KEY_LOCK_CONSTRUCT] = {}
-	customComponent[KEY_TROVE] = Trove.new()
+	customComponent[KEY_JANITOR] = Janitor.new()
 	customComponent[KEY_EXTENSIONS] = config.Extensions or {}
 	customComponent[KEY_STARTED] = false
 	customComponent.Tag = config.Tag
-	customComponent.AncestorsChanged = customComponent[KEY_TROVE]:Construct(Signal)
-	customComponent.Started = customComponent[KEY_TROVE]:Construct(Signal)
-	customComponent.Stopped = customComponent[KEY_TROVE]:Construct(Signal)
+	customComponent.AncestorsChanged = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
+	customComponent.Started = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
+	customComponent.Stopped = customComponent[KEY_JANITOR]:Add(Signal.new(), "Destroy")
 	setmetatable(customComponent, Component)
 
 	table.insert(UNSETUP_COMPONENTS, customComponent)
-	local delaySetup = if config.DelaySetup then config.DelaySetup else customComponent.DelaySetup
+	local delaySetup = if config.DelaySetup ~= nil then config.DelaySetup else customComponent.DelaySetup
 	if not delaySetup then
 		Component._setup(customComponent)
 	else
 		task.delay(30, function()
 			if table.find(UNSETUP_COMPONENTS, customComponent) then
-				warn(customComponent, "Component:_setup() was not called within 30 seconds of instantiation.")
+				warn(`Component "{config.Tag}": _setup() was not called within 30 seconds of instantiation.`)
 			end
 		end)
 	end
@@ -493,10 +548,14 @@ function Component:_instantiate(instance: Instance)
 	local component = setmetatable({}, self)
 	component.Instance = instance
 
-	component[KEY_ACTIVE_EXTENSIONS] = GetActiveExtensions(component, self[KEY_EXTENSIONS], table.clone(self[KEY_CLASS_ACTIVE_EXTENSIONS] :: any))
-	for _, extension in ipairs(component[KEY_ACTIVE_EXTENSIONS]) do
-		if not table.find(self[KEY_CLASS_ACTIVE_EXTENSIONS], extension) then
-			BindExtensionMethod(component, extension)
+	local activeExtensions = GetActiveExtensions(self, component)
+	component[KEY_ACTIVE_EXTENSIONS] = activeExtensions
+
+	if not self[KEY_SHARED_EXTENSIONS] then
+		for _, extension in ipairs(activeExtensions) do
+			if not table.find(self[KEY_CLASS_ACTIVE_EXTENSIONS], extension) then
+				BindExtensionMethod(component, extension)
+			end
 		end
 	end
 
@@ -520,32 +579,45 @@ end
 	It is automatically called when the component class is created, unless the
 	`DelaySetup` option is set to `true` in the component configuration.
 	If `DelaySetup` is `true`, then this method must be called manually.
+
+	Calling it a second time, or after the class was destroyed, only warns.
 ]=]
 function Component:_setup()
 	local idx = table.find(UNSETUP_COMPONENTS, self)
-	if idx then
-		table.remove(UNSETUP_COMPONENTS, idx)
-	else
-		warn(self, ":_setup was already called for this component.")
+	if not idx then
+		warn(`Component "{self.Tag}": _setup() was already called, or the class was destroyed.`)
+		return
 	end
-	
-	local watchingInstances = {}
+	table.remove(UNSETUP_COMPONENTS, idx)
 
-	self[KEY_CLASS_ACTIVE_EXTENSIONS] = GetActiveExtensions(self, self[KEY_EXTENSIONS], {}, true)
+	local instanceToComponent = self[KEY_INST_TO_COMPONENTS]
+	local pendingConstructs = self[KEY_LOCK_CONSTRUCT]
+	local components = self[KEY_COMPONENTS]
+	local watchingInstances: { [Instance]: RBXScriptConnection } = {}
+	local lastConstructId = 0
+	local isDestroyed = false
+
+	self[KEY_CLASS_ACTIVE_EXTENSIONS] = OrderExtensions(self[KEY_EXTENSIONS], {}, IsUnconditional)
 	BindExtensionMethods(self, self[KEY_CLASS_ACTIVE_EXTENSIONS]) -- Added by Raildex
 
 	local function StartComponent(component)
 		component[KEY_STARTING] = coroutine.running()
 
+		-- KEY_STARTING is cleared when a hook or the Start method stops the component
 		InvokeExtensionFn(component, "Starting")
+		if component[KEY_STARTING] == nil then
+			return
+		end
 
 		component:Start()
 		if component[KEY_STARTING] == nil then
-			-- Component's Start method stopped the component
 			return
 		end
 
 		InvokeExtensionFn(component, "Started")
+		if component[KEY_STARTING] == nil then
+			return
+		end
 
 		local hasHeartbeatUpdate = typeof(component.HeartbeatUpdate) == "function"
 		local hasSteppedUpdate = typeof(component.SteppedUpdate) == "function"
@@ -583,21 +655,17 @@ function Component:_setup()
 	end
 
 	local function StopComponent(component)
-		if component[KEY_STARTING] then
+		local startThread = component[KEY_STARTING]
+		if startThread then
 			-- Stop the component during its start method invocation:
-			local startThread = component[KEY_STARTING] :: thread
+			component[KEY_STARTING] = nil
 			if coroutine.status(startThread) ~= "normal" then
-				pcall(function()
-					task.cancel(startThread)
-				end)
+				pcall(task.cancel, startThread)
 			else
 				task.defer(function()
-					pcall(function()
-						task.cancel(startThread)
-					end)
+					pcall(task.cancel, startThread)
 				end)
 			end
-			component[KEY_STARTING] = nil
 		end
 
 		if component._heartbeatUpdate then
@@ -614,53 +682,59 @@ function Component:_setup()
 			RunService:UnbindFromRenderStep(component._renderName)
 		end
 
-		InvokeExtensionFn(component, "Stopping")
-		component:Stop()
-		InvokeExtensionFn(component, "Stopped")
+		RunStopHooks(component, "Stopping")
+		RunStopStep(component.Stop, component)
+		RunStopHooks(component, "Stopped")
 		self.Stopped:Fire(component)
 	end
 
-	local function SafeConstruct(instance, id)
-		if self[KEY_LOCK_CONSTRUCT][instance] ~= id then
-			return nil
+	local function TryStartComponent(instance: Instance, component)
+		if instanceToComponent[instance] == component then
+			StartComponent(component)
 		end
-		local component = self:_instantiate(instance)
-		if self[KEY_LOCK_CONSTRUCT][instance] ~= id then
-			return nil
-		end
-		return component
 	end
 
-	local function TryConstructComponent(instance)
-		if self[KEY_INST_TO_COMPONENTS][instance] then
+	-- The id tells a construct that yields whether the instance has since been removed or
+	-- queued again.
+	local function ConstructComponent(instance: Instance, id: number)
+		if pendingConstructs[instance] ~= id then
 			return
 		end
-		local id = self[KEY_LOCK_CONSTRUCT][instance] or 0
-		id += 1
-		self[KEY_LOCK_CONSTRUCT][instance] = id
-		task.defer(function()
-			local component = SafeConstruct(instance, id)
-			if not component then
-				return
-			end
-			self[KEY_INST_TO_COMPONENTS][instance] = component
-			table.insert(self[KEY_COMPONENTS] :: table, component)
-			task.defer(function()
-				if self[KEY_INST_TO_COMPONENTS][instance] == component then
-					StartComponent(component)
-				end
-			end)
-		end)
-	end
 
-	local function TryDeconstructComponent(instance)
-		local component = self[KEY_INST_TO_COMPONENTS][instance]
+		local component = self:_instantiate(instance)
+		if pendingConstructs[instance] ~= id then
+			return
+		end
+
+		pendingConstructs[instance] = nil
 		if not component then
 			return
 		end
-		self[KEY_INST_TO_COMPONENTS][instance] = nil
-		self[KEY_LOCK_CONSTRUCT][instance] = nil
-		local components = self[KEY_COMPONENTS] :: table
+
+		instanceToComponent[instance] = component
+		table.insert(components, component)
+		task.defer(TryStartComponent, instance, component)
+	end
+
+	local function TryConstructComponent(instance: Instance)
+		if instanceToComponent[instance] then
+			return
+		end
+
+		lastConstructId += 1
+		pendingConstructs[instance] = lastConstructId
+		task.defer(ConstructComponent, instance, lastConstructId)
+	end
+
+	local function TryDeconstructComponent(instance: Instance)
+		pendingConstructs[instance] = nil
+
+		local component = instanceToComponent[instance]
+		if not component then
+			return
+		end
+
+		instanceToComponent[instance] = nil
 		local index = table.find(components, component)
 		if index then
 			local n = #components
@@ -672,53 +746,85 @@ function Component:_setup()
 		end
 	end
 
-	local function StartWatchingInstance(instance)
-		if watchingInstances[instance] then
-			return
-		end
-		local function IsInAncestorList(): boolean
-			for _, parent in ipairs(self[KEY_ANCESTORS] :: {Instance}) do
-				if instance:IsDescendantOf(parent) then
-					return true
-				end
+	local function IsInAncestorList(instance: Instance): boolean
+		for _, parent in ipairs(self[KEY_ANCESTORS] :: { Instance }) do
+			if instance:IsDescendantOf(parent) then
+				return true
 			end
-			return false
 		end
-		local ancestryChangedHandle = self[KEY_TROVE]:Connect(RailUtil.Signal.combine({
-			instance.AncestryChanged,
-			self.AncestorsChanged,
-		}), function(_, parent)
-			if parent and IsInAncestorList() then
-				TryConstructComponent(instance)
-			else
-				TryDeconstructComponent(instance)
-			end
-		end)
-		watchingInstances[instance] = ancestryChangedHandle
-		if IsInAncestorList() then
+
+		return false
+	end
+
+	local function UpdateInstance(instance: Instance, isParented: boolean)
+		if isParented and IsInAncestorList(instance) then
 			TryConstructComponent(instance)
+		else
+			TryDeconstructComponent(instance)
 		end
 	end
 
 	local function InstanceTagged(instance: Instance)
-		StartWatchingInstance(instance)
+		if isDestroyed or watchingInstances[instance] then
+			return
+		end
+
+		watchingInstances[instance] = instance.AncestryChanged:Connect(function(_, parent)
+			UpdateInstance(instance, parent ~= nil)
+		end)
+		if IsInAncestorList(instance) then
+			TryConstructComponent(instance)
+		end
 	end
 
 	local function InstanceUntagged(instance: Instance)
-		local watchHandle = watchingInstances[instance]
-		if watchHandle then
+		local connection = watchingInstances[instance]
+		if connection then
 			watchingInstances[instance] = nil
-			self[KEY_TROVE]:Remove(watchHandle)
+			connection:Disconnect()
 		end
+
 		TryDeconstructComponent(instance)
 	end
 
-	self[KEY_TROVE]:Connect(CollectionService:GetInstanceAddedSignal(self.Tag), InstanceTagged)
-	self[KEY_TROVE]:Connect(CollectionService:GetInstanceRemovedSignal(self.Tag), InstanceUntagged)
+	local function InstanceAlreadyTagged(instance: Instance)
+		if instance:HasTag(self.Tag) and instance:IsDescendantOf(game) then
+			InstanceTagged(instance)
+		end
+	end
 
-	local tagged = CollectionService:GetTagged(self.Tag)
-	for _, instance in ipairs(tagged) do
-		task.defer(InstanceTagged, instance)
+	local function GetWatchedInstances(): { Instance }
+		local instances = {}
+		for instance in watchingInstances do
+			table.insert(instances, instance)
+		end
+
+		return instances
+	end
+
+	local janitor = self[KEY_JANITOR]
+	janitor:Add(
+		self.AncestorsChanged:Connect(function()
+			for _, instance in GetWatchedInstances() do
+				if watchingInstances[instance] then
+					UpdateInstance(instance, true)
+				end
+			end
+		end),
+		"Disconnect"
+	)
+	janitor:Add(CollectionService:GetInstanceAddedSignal(self.Tag):Connect(InstanceTagged), "Disconnect")
+	janitor:Add(CollectionService:GetInstanceRemovedSignal(self.Tag):Connect(InstanceUntagged), "Disconnect")
+
+	self[KEY_TEARDOWN] = function()
+		isDestroyed = true
+		for _, instance in GetWatchedInstances() do
+			InstanceUntagged(instance)
+		end
+	end
+
+	for _, instance in CollectionService:GetTagged(self.Tag) do
+		task.defer(InstanceAlreadyTagged, instance)
 	end
 end
 
@@ -916,6 +1022,9 @@ end
 	function passes the sibling component of the given class and a janitor to handle any connections
 	you may make within it. The Janitor is cleaned up whenever either compenent is stopped.
 
+	Given an array of component classes, the function runs while all of them are present, and
+	is passed an array of their components in the same order.
+
 	```lua
 	local AnotherComponentClass = require(somewhere.AnotherComponent)
 
@@ -932,8 +1041,22 @@ end
 	end
 	```
 ]=]
-function Component:WhileHasComponent(componentClassOrClasses: ComponentClass | {ComponentClass}, fn: (components: Component | {Component}, jani: Janitor) -> ())
+function Component:WhileHasComponent(
+	componentClassOrClasses: ComponentClass | { ComponentClass },
+	fn: (components: Component | { Component }, jani: Janitor) -> ()
+)
+	assert(
+		type(componentClassOrClasses) == "table",
+		"Component:WhileHasComponent() expects a component class or an array of component classes."
+	)
+
+	local instance = self.Instance
+	local isSingleClass = (componentClassOrClasses :: any).Tag ~= nil
+	local componentClasses = if isSingleClass then { componentClassOrClasses } else componentClassOrClasses
+
 	local bindJani = Janitor.new()
+	local activeJani: any = nil
+	local activeComponents: { Component }? = nil
 
 	local connProxy = {}
 	connProxy.IsConnected = true
@@ -947,71 +1070,96 @@ function Component:WhileHasComponent(componentClassOrClasses: ComponentClass | {
 	setmetatable(connProxy, {
 		__call = function(t, ...)
 			return t.Destroy(...)
-		end
+		end,
 	})
 
-	bindJani:Add(connProxy)
-	bindJani:AddPromise(Promise.fromEvent(self.Stopped, function(c)
-		return c.Instance == self.Instance
-	end):andThen(connProxy.Destroy))
+	local function Deactivate()
+		local jani = activeJani
+		if jani then
+			activeJani = nil
+			activeComponents = nil
 
-	assert(typeof(componentClassOrClasses) == "table", "Component:WhileHasComponent() expects a component class or an array of component classes.")
-	local isSingleComponentClass = if (componentClassOrClasses :: any).Tag == nil then true else false
-	-- Normalize to array of classes
-	local componentClasses = if isSingleComponentClass then componentClassOrClasses else {componentClassOrClasses}
+			-- The callback may already have destroyed it, which strips its methods.
+			if jani.Destroy then
+				jani:Destroy()
+			end
+		end
+	end
 
-	-- Helper to get all component instances for self.Instance
-	local function getAllComponents()
-		local components = {}
-		for i, class in ipairs(componentClasses) do
-			local inst = self:GetComponent(class)
-			if not inst then
+	local function GetSiblings(): { Component }?
+		local siblings = {}
+		for index, class in ipairs(componentClasses) do
+			local sibling = class[KEY_INST_TO_COMPONENTS][instance]
+			if not sibling then
 				return nil
 			end
-			components[i] = inst
+			siblings[index] = sibling
 		end
-		return components
+
+		return siblings
 	end
 
-	-- Track janitors for each set of components
-	local activeJanitors = {}
-
-	local function SetupIfAllPresent()
-		local components = getAllComponents()
-		if not components then return end
-		-- Prevent duplicate setups for the same set
-		if activeJanitors[self.Instance] then return end
-		local currentJani = bindJani:Add(Janitor.new(), "Destroy", self.Instance)
-		activeJanitors[self.Instance] = currentJani
-
-		if isSingleComponentClass then
-			-- If only one component class, just pass it directly to maintain backwards compatibility
-			components = table.unpack(components)
+	local function IsActiveFor(siblings: { Component }): boolean
+		if not activeComponents then
+			return false
 		end
-		currentJani:Add(task.spawn(fn, components, currentJani))
 
-		-- If any component stops, destroy janitor
-		for i, class in ipairs(componentClasses) do
-			currentJani:AddPromise(Promise.fromEvent(class.Stopped, function(c)
-				return c.Instance == self.Instance
-			end):andThen(function()
-				currentJani:Destroy()
-				activeJanitors[self.Instance] = nil
-			end))
+		for index, sibling in siblings do
+			if activeComponents[index] ~= sibling then
+				return false
+			end
+		end
+
+		return true
+	end
+
+	local function ActivateIfAllPresent()
+		if not connProxy.IsConnected then
+			return
+		end
+
+		local siblings = GetSiblings()
+		if not siblings or IsActiveFor(siblings) then
+			return
+		end
+		Deactivate()
+
+		local jani = Janitor.new()
+		activeJani = jani
+		activeComponents = siblings
+
+		local thread = task.spawn(fn, if isSingleClass then siblings[1] else table.clone(siblings), jani)
+		if coroutine.status(thread) == "dead" then
+			return
+		end
+
+		if activeJani == jani and jani.Add then
+			jani:Add(thread)
+		else
+			pcall(task.cancel, thread)
 		end
 	end
 
-	-- Listen for all component start events
+	bindJani:Add(Deactivate, true)
+	bindJani:Add(self.Stopped:Connect(function(component)
+		if component == self then
+			connProxy.Disconnect()
+		end
+	end))
 	for _, class in ipairs(componentClasses) do
 		bindJani:Add(class.Started:Connect(function(component)
-			if component.Instance == self.Instance then
-				SetupIfAllPresent()
+			if component.Instance == instance then
+				ActivateIfAllPresent()
+			end
+		end))
+		bindJani:Add(class.Stopped:Connect(function(component)
+			if activeComponents and table.find(activeComponents, component) then
+				Deactivate()
 			end
 		end))
 	end
 
-	-- Initial check in case all are already present
-	SetupIfAllPresent()
+	ActivateIfAllPresent()
 
 	return connProxy
 end
@@ -1104,12 +1252,23 @@ end
 	```
 ]=]
 
+--[=[
+	@tag Component Class
+
+	Destroys the component class. Every running component is stopped, no new ones are
+	constructed, and the class signals are disconnected.
+]=]
 function Component:Destroy()
 	local idx = table.find(UNSETUP_COMPONENTS, self)
 	if idx then
 		table.remove(UNSETUP_COMPONENTS, idx)
 	end
-	self[KEY_TROVE]:Destroy()
+
+	local teardown = self[KEY_TEARDOWN]
+	if teardown then
+		teardown()
+	end
+	self[KEY_JANITOR]:Cleanup()
 end
 
 return Component
